@@ -126,3 +126,8 @@ bindsym --release Alt_L nop sway-peek-tap
 bindsym --release Alt_R nop sway-peek-tap
 exec /usr/bin/python3 ~/.config/sway/sway-peek.py
 ```
+
+### Bradley
+
+Go terminal app for note parsing, taking, etc.
+
