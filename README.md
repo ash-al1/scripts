@@ -110,3 +110,19 @@ def main(args=None):
         node.destroy_node()                                                         
         rclpy.shutdown()
 ```
+
+### Sway Peek
+
+Instead of sway-bar.
+
+```text
+bar sway-peek-keys {
+    mode hide
+    hidden_state hide
+    modifier Mod1
+    swaybar_command /bin/true
+}
+bindsym --release Alt_L nop sway-peek-tap
+bindsym --release Alt_R nop sway-peek-tap
+exec /usr/bin/python3 ~/.config/sway/sway-peek.py
+```
