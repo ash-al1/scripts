@@ -97,7 +97,8 @@ def read_json(*command):
 
 
 def system_status():
-    fields = [dt.datetime.now().strftime("%-I:%M %p")]
+    now = dt.datetime.now()
+    fields = [now.strftime("%b %-d\n%H:%M")]
     batteries = []
     for path in Path("/sys/class/power_supply").glob("BAT*/capacity"):
         try:
@@ -261,11 +262,9 @@ class Overlay:
             label = text_label(value)
             if index:
                 divider = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
-                readouts.pack_start(divider, False, False, 0)
-            end_field = index > 0 and index == len(fields) - 1
-            if end_field:
-                label.set_xalign(1)
-            readouts.pack_start(label, end_field, end_field, 0)
+                divider.set_halign(Gtk.Align.CENTER)
+                readouts.pack_start(divider, True, True, 0)
+            readouts.pack_start(label, False, False, 0)
         status.pack_start(readouts, False, False, 0)
         self.summary.pack_start(status, False, False, 0)
 
@@ -323,7 +322,7 @@ class Overlay:
             box.pack_start(text_label(meta), False, False, 0)
         if action is not None:
             button = Gtk.Button()
-            button.add(text_label(action[1][:100] or "Open", lines=2))
+            button.add(text_label(action[1][:100], lines=2))
             button.set_halign(Gtk.Align.START)
             button.set_can_focus(False)
             button.connect(
@@ -615,7 +614,22 @@ class PeekService:
             "body": body[:8000],
             "critical": hints.get("urgency", 1) == 2,
         }
-        action = next(iter(zip(actions[::2], actions[1::2])), None)
+        pairs = [
+            (key, label.strip()) for key, label in zip(actions[::2], actions[1::2])
+        ]
+        action = next(
+            (
+                (key, label)
+                for key, label in pairs
+                if key and key != "default" and label
+            ),
+            None,
+        )
+        if action is None:
+            action = next(
+                ((key, label or "Open") for key, label in pairs if key == "default"),
+                None,
+            )
         timeout = (
             GLib.timeout_add(expiry, self.expire, entry_id) if expiry > 0 else None
         )
