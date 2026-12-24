@@ -5,6 +5,7 @@ import datetime as dt
 import json
 import logging
 import os
+import re
 import signal
 import socket
 import sqlite3
@@ -27,6 +28,7 @@ LOGGER = logging.getLogger(__name__)
 WIDTH = 310
 GAP = 9
 HOLD_MS = 1000
+STATUS_MS = 1000
 PEEK_MS = 4500
 ALERT_MS = 7000
 HISTORY_LIMIT = 200
@@ -65,6 +67,16 @@ window.sway-peek, .sway-peek viewport, .sway-peek scrolledwindow {
     text-shadow: none;
     padding: 2px 7px;
 }
+.sway-peek .clear-button {
+    background: #070a08;
+    color: #edf0e8;
+    border: 1px solid #929894;
+    border-radius: 5px;
+    box-shadow: inset 0 0 0 4px #191d1b;
+    padding: 7px 14px;
+    font: 16px sans-serif;
+}
+.sway-peek .clear-button:hover { background: #171c18; }
 """
 INTERFACE = """
 <node><interface name="org.freedesktop.Notifications">
@@ -96,23 +108,74 @@ def read_json(*command):
         return None
 
 
+def volume_status():
+    def query(command):
+        return subprocess.check_output(
+            ("pactl", command, "@DEFAULT_SINK@"),
+            env={**os.environ, "LC_ALL": "C"},
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=0.8,
+        )
+
+    try:
+        level = re.search(r"(\d+)%", query("get-sink-volume"))
+        muted = "yes" in query("get-sink-mute")
+    except (OSError, subprocess.SubprocessError):
+        level = None
+    if level is None:
+        return "× --"
+    return f"{'×' if muted else '♪'} {level[1]}%"
+
+
+def bluetooth_status():
+    try:
+        objects = (
+            Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            .call_sync(
+                "org.bluez",
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "GetManagedObjects",
+                None,
+                GLib.VariantType.new("(a{oa{sa{sv}}})"),
+                Gio.DBusCallFlags.NO_AUTO_START,
+                500,
+                None,
+            )
+            .unpack()[0]
+        )
+    except GLib.Error:
+        objects = {}
+    for _path, interfaces in sorted(objects.items()):
+        adapter = interfaces.get("org.bluez.Adapter1")
+        if adapter:
+            # The address only fits beside the other columns without its colons.
+            address = adapter["Address"].replace(":", "")
+            return f"{'ᛒ' if adapter['Powered'] else '×'} {address}"
+    return "× no bt"
+
+
 def system_status():
-    now = dt.datetime.now()
-    fields = [now.strftime("%b %-d\n%H:%M")]
+    """Return the text of the three status columns, each up to two lines."""
     batteries = []
     for path in Path("/sys/class/power_supply").glob("BAT*/capacity"):
         try:
             batteries.append(int(path.read_text()))
         except (OSError, ValueError):
             continue
+    levels = [volume_status()]
     if batteries:
-        fields.append(f"{round(sum(batteries) / len(batteries))}%")
+        levels.insert(0, f"ϟ {round(sum(batteries) / len(batteries))}%")
 
     # Ask the kernel which source address it would use, without sending a packet.
     routes = read_json("ip", "-j", "-4", "route", "get", "192.0.2.1")
-    if routes and routes[0].get("prefsrc"):
-        fields.append(routes[0]["prefsrc"])
-    return fields
+    address = (routes[0].get("prefsrc") if routes else None) or "no ip"
+    return [
+        dt.datetime.now().strftime("%b %-d\n%H:%M"),
+        "\n".join(levels),
+        f"{address}\n{bluetooth_status()}",
+    ]
 
 
 def open_workspaces(tree):
@@ -221,7 +284,7 @@ def remove_timer(source):
 
 
 class Overlay:
-    def __init__(self, invoke, dismiss):
+    def __init__(self, invoke, dismiss, clear_all):
         self.invoke = invoke
         self.dismiss = dismiss
         self.window, self.set_full_height = layer_window()
@@ -235,6 +298,11 @@ class Overlay:
         self.window.add(self.stack)
         self.summary = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=GAP)
         self.stack.pack_start(self.summary, False, False, 0)
+        self.clear = Gtk.Button(label="Clear")
+        self.clear.get_style_context().add_class("clear-button")
+        self.clear.set_can_focus(False)
+        self.clear.connect("clicked", lambda *_args: clear_all())
+        self.stack.pack_start(self.clear, False, False, 0)
         self.scroll = Gtk.ScrolledWindow()
         self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
         self.scroll.set_overlay_scrolling(False)
@@ -249,6 +317,8 @@ class Overlay:
         self.stack.show()
         self.mode = "idle"
         self.rows = []
+        self.status_labels = []
+        self.status_timer = None
         self.alert_action = False
 
     def show_summary(self):
@@ -257,14 +327,15 @@ class Overlay:
         status = card()
         status.get_style_context().add_class("status-card")
         readouts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        fields = system_status()
-        for index, value in enumerate(fields):
+        self.status_labels = []
+        for index, value in enumerate(system_status()):
             label = text_label(value)
             if index:
                 divider = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
                 divider.set_halign(Gtk.Align.CENTER)
                 readouts.pack_start(divider, True, True, 0)
             readouts.pack_start(label, False, False, 0)
+            self.status_labels.append(label)
         status.pack_start(readouts, False, False, 0)
         self.summary.pack_start(status, False, False, 0)
 
@@ -298,6 +369,14 @@ class Overlay:
             workspace_card.pack_start(grid, False, False, 0)
             self.summary.pack_start(workspace_card, False, False, 0)
         self.summary.show_all()
+
+    def refresh_status(self):
+        if self.mode == "idle":
+            self.status_timer = None
+            return False
+        for label, value in zip(self.status_labels, system_status()):
+            label.set_text(value)
+        return True
 
     def notification_card(self, record, action, *, popup=False):
         box = card()
@@ -373,6 +452,8 @@ class Overlay:
             contents.pack_start(empty, False, False, 0)
         replace_child(self.scroll, contents)
         self.scroll.show()
+        self.clear.set_label(f"Clear {len(self.rows)}")
+        self.clear.set_visible(bool(self.rows))
         self.fit()
         if previous:
             GLib.idle_add(self.scroll.get_vadjustment().set_value, previous)
@@ -401,6 +482,10 @@ class Overlay:
         self.mode = mode
         self.summary.set_visible(mode != "idle")
         self.scroll.set_visible(mode == "history")
+        if mode != "history":
+            self.clear.hide()
+        if mode != "idle" and self.status_timer is None:
+            self.status_timer = GLib.timeout_add(STATUS_MS, self.refresh_status)
         self.fit()
 
     def fit(self):
@@ -417,7 +502,8 @@ class Overlay:
         if surface is None:
             return False
         region = cairo.Region()
-        if self.mode == "history":
+        # The list is empty until history is first filled.
+        if self.mode == "history" and self.scroll.get_child() is not None:
             origin = self.scroll.translate_coordinates(self.window, 0, 0)
             if origin is not None:
                 clip_top = origin[1]
@@ -439,14 +525,16 @@ class Overlay:
                                 origin[0], top, row.get_allocated_width(), bottom - top
                             )
                         )
-        if self.alert_slot.get_visible():
-            origin = self.alert_slot.translate_coordinates(self.window, 0, 0)
+        for widget in (self.clear, self.alert_slot):
+            if not widget.get_visible():
+                continue
+            origin = widget.translate_coordinates(self.window, 0, 0)
             if origin is not None:
                 region.union(
                     cairo.RectangleInt(
                         *origin,
-                        self.alert_slot.get_allocated_width(),
-                        self.alert_slot.get_allocated_height(),
+                        widget.get_allocated_width(),
+                        widget.get_allocated_height(),
                     )
                 )
         surface.input_shape_combine_region(region, 0, 0)
@@ -507,7 +595,7 @@ class PeekService:
             "SELECT COALESCE(MAX(id), 0) + 1 FROM notifications"
         ).fetchone()[0]
         self.active = {}
-        self.overlay = Overlay(self.invoke, self.dismiss)
+        self.overlay = Overlay(self.invoke, self.dismiss, self.clear_all)
         self.hold_timer = None
         self.peek_timer = None
         self.alert_timer = None
@@ -695,6 +783,13 @@ class PeekService:
 
     def dismiss(self, entry_id):
         self.close(entry_id, 2, forget=True)
+
+    def clear_all(self):
+        with self.database:
+            self.database.execute("DELETE FROM notifications")
+        for entry_id in list(self.active):
+            self.close(entry_id, 2)
+        self.refresh_history()
 
     def invoke(self, entry_id, action):
         entry = self.active.get(entry_id)
