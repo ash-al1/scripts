@@ -21,7 +21,8 @@ const (
 	maxNoteBytes = 1 << 20
 )
 
-// Paper is one PDF. Its filename is the key and is unique in the library.
+// Paper is one entry: a PDF, or a note with no PDF. Its filename is the key and
+// is unique in the library.
 type Paper struct {
 	Name       string // filename, with extension
 	Genre      string
@@ -62,16 +63,21 @@ func dataDir() (string, error) {
 	return filepath.Abs(dir)
 }
 
-func pdfPath(dir string, p Paper) string {
+func paperPath(dir string, p Paper) string {
 	return filepath.Join(dir, "pdfs", p.Genre, p.Name)
 }
 
-func noteName(pdf string) string {
-	return strings.TrimSuffix(pdf, filepath.Ext(pdf)) + ".md"
+func noteName(paper string) string {
+	return strings.TrimSuffix(paper, filepath.Ext(paper)) + ".md"
 }
 
-func notePath(dir, pdf string) string {
-	return filepath.Join(dir, "notes", noteName(pdf))
+// notePath is in notes/ for a PDF. A note with no PDF is itself the file in the
+// genre folder.
+func notePath(dir string, p Paper) string {
+	if isNoteName(p.Name) {
+		return paperPath(dir, p)
+	}
+	return filepath.Join(dir, "notes", noteName(p.Name))
 }
 
 func hidden(name string) bool { return strings.HasPrefix(name, ".") }
@@ -80,9 +86,11 @@ func isPDFName(name string) bool {
 	return strings.EqualFold(filepath.Ext(name), ".pdf")
 }
 
+func isNoteName(name string) bool { return filepath.Ext(name) == ".md" }
+
 // isPaper reports whether a file in a genre folder is a paper.
 func isPaper(f fs.DirEntry) bool {
-	return f.Type().IsRegular() && !hidden(f.Name()) && isPDFName(f.Name())
+	return f.Type().IsRegular() && !hidden(f.Name()) && (isPDFName(f.Name()) || isNoteName(f.Name()))
 }
 
 // scan reads the library from disk and returns all genres, in display order.
@@ -120,7 +128,7 @@ func scan(dir string, st State) ([]Genre, error) {
 			g.Papers = append(g.Papers, Paper{
 				Name:    f.Name(),
 				Genre:   g.Name,
-				HasNote: notes[noteName(f.Name())],
+				HasNote: isNoteName(f.Name()) || notes[noteName(f.Name())],
 			})
 		}
 		genres = append(genres, g)
@@ -180,8 +188,8 @@ func visibleGenres(genres []Genre) []Genre {
 
 var genreName = regexp.MustCompile(`^[A-Za-z]{1,32}$`)
 
-// moveToGenre moves the PDF of p to genre and creates the folder if it is
-// missing. The note stays where it is.
+// moveToGenre moves the file of p to genre and creates the folder if it is
+// missing. The note of a PDF stays where it is.
 func moveToGenre(dir string, p Paper, genre string) error {
 	if p.Genre == genre {
 		return nil
@@ -189,7 +197,7 @@ func moveToGenre(dir string, p Paper, genre string) error {
 	if err := os.MkdirAll(filepath.Join(dir, "pdfs", genre), 0o755); err != nil {
 		return err
 	}
-	return moveFile(pdfPath(dir, p), pdfPath(dir, Paper{Name: p.Name, Genre: genre}))
+	return moveFile(paperPath(dir, p), paperPath(dir, Paper{Name: p.Name, Genre: genre}))
 }
 
 // removeGenre moves every paper of genre to unsorted and removes the empty
@@ -208,7 +216,7 @@ func removeGenre(dir, genre string) error {
 		if !isPaper(f) {
 			return fmt.Errorf("genre not removed: %s is not a paper", f.Name())
 		}
-		_, err := os.Lstat(pdfPath(dir, Paper{Name: f.Name(), Genre: unsorted}))
+		_, err := os.Lstat(paperPath(dir, Paper{Name: f.Name(), Genre: unsorted}))
 		if err == nil {
 			return fmt.Errorf("genre not removed: %s is already in unsorted", f.Name())
 		} else if !errors.Is(err, fs.ErrNotExist) {
@@ -223,7 +231,7 @@ func removeGenre(dir, genre string) error {
 	return os.Remove(folder) // fails if the folder is not empty
 }
 
-// deletePaper moves the PDF of p and its note to the trash, or neither of them.
+// deletePaper moves the file of p and its note to the trash, or neither of them.
 // The note stays if another PDF uses it too.
 func deletePaper(dir string, p Paper) error {
 	genres, err := scan(dir, newState())
@@ -233,16 +241,16 @@ func deletePaper(dir string, p Paper) error {
 	shared := false
 	for _, g := range genres {
 		for _, q := range g.Papers {
-			if noteName(q.Name) == noteName(p.Name) && (q.Name != p.Name || q.Genre != p.Genre) {
+			if notePath(dir, q) == notePath(dir, p) && (q.Name != p.Name || q.Genre != p.Genre) {
 				shared = true
 			}
 		}
 	}
-	undo, err := trash(pdfPath(dir, p))
-	if err != nil || shared {
+	undo, err := trash(paperPath(dir, p))
+	if err != nil || shared || isNoteName(p.Name) {
 		return err
 	}
-	if _, err := trash(notePath(dir, p.Name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if _, err := trash(notePath(dir, p)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		if uerr := undo(); uerr != nil {
 			return fmt.Errorf("%w; the pdf is in the trash: %w", err, uerr)
 		}
@@ -275,33 +283,61 @@ func uploadPDF(dir, src string) (string, error) {
 		return "", errors.New("file is already in the bradley folder")
 	}
 
+	if err := checkFree(dir, name); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "pdfs", unsorted), 0o755); err != nil {
+		return "", err
+	}
+	p := Paper{Name: name, Genre: unsorted}
+	if err := moveFile(src, paperPath(dir, p)); err != nil {
+		return "", err
+	}
+	if err := createNote(dir, p); err != nil {
+		return name, fmt.Errorf("create note: %w", err)
+	}
+	return name, nil
+}
+
+// checkFree returns errExists if a paper or a note already uses name, whatever
+// its extension or case.
+func checkFree(dir, name string) error {
 	genres, err := scan(dir, newState())
 	if err != nil {
-		return "", err
+		return err
 	}
 	for _, g := range genres {
 		for _, p := range g.Papers {
 			if strings.EqualFold(noteName(p.Name), noteName(name)) {
-				return "", errExists
+				return errExists
 			}
 		}
 	}
-	if _, err := os.Lstat(notePath(dir, name)); err == nil {
-		return "", errExists
+	if _, err := os.Lstat(filepath.Join(dir, "notes", noteName(name))); err == nil {
+		return errExists
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return "", err
+		return err
 	}
+	return nil
+}
 
-	if err := os.MkdirAll(filepath.Join(dir, "pdfs", unsorted), 0o755); err != nil {
-		return "", err
+// newNote creates an empty note with no PDF in genre. title is the filename
+// without its extension.
+func newNote(dir, genre, title string) (Paper, error) {
+	title = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(title), ".md"))
+	switch {
+	case title == "":
+		return Paper{}, errors.New("name is empty")
+	case hidden(title):
+		return Paper{}, errors.New("name cannot start with a dot")
+	case strings.Contains(title, "/"):
+		return Paper{}, errors.New("name cannot contain /")
 	}
-	if err := moveFile(src, pdfPath(dir, Paper{Name: name, Genre: unsorted})); err != nil {
-		return "", err
+	p := Paper{Name: title + ".md", Genre: genre, HasNote: true}
+	if err := checkFree(dir, p.Name); err != nil {
+		return Paper{}, err
 	}
-	if err := createNote(dir, name); err != nil {
-		return name, fmt.Errorf("create note: %w", err)
-	}
-	return name, nil
+	return p, createNote(dir, p)
 }
 
 func hasPDFHeader(path string) (bool, error) {
@@ -390,13 +426,14 @@ func sameSize(a, b string) error {
 	return nil
 }
 
-// createNote creates the empty note of a PDF. It fails with fs.ErrExist if the
-// note is already there.
-func createNote(dir, pdf string) error {
-	if err := os.MkdirAll(filepath.Join(dir, "notes"), 0o755); err != nil {
+// createNote creates the empty note of a paper. It fails with fs.ErrExist if
+// the note is already there.
+func createNote(dir string, p Paper) error {
+	path := notePath(dir, p)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(notePath(dir, pdf), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}

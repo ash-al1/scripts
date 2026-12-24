@@ -9,8 +9,9 @@ import (
 	"time"
 )
 
-// library makes a data dir in a temp folder. Keys are "Genre/name.pdf". Every
-// paper gets a note with the given text. The trash and the home folder are in
+// library makes a data dir in a temp folder. Keys are "Genre/name.pdf", or
+// "Genre/name.md" for a note with no PDF. Every paper gets a note with the given
+// text. The trash and the home folder are in
 // temp folders too, so tests never touch real files.
 func library(t *testing.T, papers map[string]string) string {
 	t.Helper()
@@ -20,7 +21,7 @@ func library(t *testing.T, papers map[string]string) string {
 	t.Setenv("XDG_DATA_HOME", "")
 	for path, note := range papers {
 		write(t, filepath.Join(dir, "pdfs", path), "%PDF-1.4 "+path)
-		write(t, notePath(dir, filepath.Base(path)), note)
+		write(t, notePath(dir, Paper{Name: filepath.Base(path), Genre: filepath.Dir(path)}), note)
 	}
 	return dir
 }
@@ -150,7 +151,7 @@ func TestUpload(t *testing.T) {
 	if err != nil || name != "Good One.PDF" {
 		t.Fatal(name, err)
 	}
-	if exists(src) || !exists(filepath.Join(dir, "pdfs/unsorted/Good One.PDF")) || read(t, notePath(dir, name)) != "" {
+	if exists(src) || !exists(filepath.Join(dir, "pdfs/unsorted/Good One.PDF")) || read(t, notePath(dir, Paper{Name: name})) != "" {
 		t.Error("upload is incomplete")
 	}
 }
@@ -177,7 +178,7 @@ func TestDeletePaper(t *testing.T) {
 	if err := deletePaper(dir, p); err != nil {
 		t.Fatal(err)
 	}
-	if exists(pdfPath(dir, p)) || exists(notePath(dir, p.Name)) {
+	if exists(paperPath(dir, p)) || exists(notePath(dir, p)) {
 		t.Error("files are still in the library")
 	}
 	if got := trashFiles(t); !slices.Equal(got, []string{"a b?.md", "a b?.pdf"}) {
@@ -187,12 +188,12 @@ func TestDeletePaper(t *testing.T) {
 	if !strings.HasPrefix(info, "[Trash Info]\nPath="+dir+"/notes/a%20b%3F.md\nDeletionDate=20") {
 		t.Error("info:", info)
 	}
-	if read(t, notePath(dir, "keep.pdf")) != "keep" {
+	if read(t, notePath(dir, Paper{Name: "keep.pdf"})) != "keep" {
 		t.Error("another note changed")
 	}
 
 	// The same name again must not replace what is in the trash.
-	write(t, pdfPath(dir, p), "%PDF- second")
+	write(t, paperPath(dir, p), "%PDF- second")
 	if err := deletePaper(dir, p); err != nil { // it has no note this time
 		t.Fatal(err)
 	}
@@ -225,7 +226,7 @@ func TestDeletePaperKeepsSharedNote(t *testing.T) {
 	if err := deletePaper(dir, Paper{Name: "a.pdf", Genre: "A"}); err != nil {
 		t.Fatal(err)
 	}
-	if !exists(filepath.Join(dir, "pdfs/B/a.pdf")) || read(t, notePath(dir, "a.pdf")) != "shared" {
+	if !exists(filepath.Join(dir, "pdfs/B/a.pdf")) || read(t, notePath(dir, Paper{Name: "a.pdf"})) != "shared" {
 		t.Error("the other paper lost its files")
 	}
 }
@@ -260,5 +261,61 @@ func TestRemoveGenreChangesNothingIfBlocked(t *testing.T) {
 				t.Error(extra, "moved", f)
 			}
 		}
+	}
+}
+
+func TestNewNote(t *testing.T) {
+	dir := library(t, map[string]string{"A/have.pdf": "", "B/12-23.md": "yesterday"})
+	write(t, filepath.Join(dir, "notes/orphan.md"), "keep me")
+	for _, title := range []string{"", "  ", ".md", ".hidden", "a/b", "../x", "HAVE", "12-23", "orphan"} {
+		if p, err := newNote(dir, "A", title); err == nil {
+			t.Errorf("%q was accepted as %v", title, p)
+		}
+	}
+	if read(t, filepath.Join(dir, "pdfs/B/12-23.md")) != "yesterday" {
+		t.Error("a note was replaced")
+	}
+	for title, want := range map[string]string{"12-24": "12-24.md", " v1.2 plan ": "v1.2 plan.md", "typed.md": "typed.md"} {
+		p, err := newNote(dir, "A", title)
+		if err != nil || p.Name != want || read(t, filepath.Join(dir, "pdfs/A", want)) != "" {
+			t.Errorf("%q: %v %v", title, p, err)
+		}
+		if exists(filepath.Join(dir, "notes", want)) {
+			t.Error("a second file in notes/ for", title)
+		}
+	}
+	src := filepath.Join(t.TempDir(), "12-24.pdf")
+	write(t, src, "%PDF-")
+	if _, err := uploadPDF(dir, src); err != errExists || !exists(src) {
+		t.Error("a pdf took the name of a note:", err)
+	}
+}
+
+// A note with no PDF is one file that moves and goes to the trash as one.
+func TestNoteOnlyMovesAndDeletes(t *testing.T) {
+	dir := library(t, map[string]string{"A/day.md": "text", "A/a.pdf": "na"})
+	if err := removeGenre(dir, "A"); err != nil {
+		t.Fatal(err)
+	}
+	p := Paper{Name: "day.md", Genre: unsorted}
+	if read(t, notePath(dir, p)) != "text" || exists(filepath.Join(dir, "pdfs/A")) {
+		t.Error("the note did not move")
+	}
+	if err := deletePaper(dir, p); err != nil {
+		t.Fatal(err)
+	}
+	if got := trashFiles(t); !slices.Equal(got, []string{"day.md"}) || exists(paperPath(dir, p)) {
+		t.Error("trash:", got)
+	}
+}
+
+// Files put there by hand can share a name. Their notes are different files.
+func TestDeleteBesideNoteOfTheSameName(t *testing.T) {
+	dir := library(t, map[string]string{"A/x.pdf": "of the pdf", "A/x.md": "alone"})
+	if err := deletePaper(dir, Paper{Name: "x.pdf", Genre: "A"}); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, filepath.Join(dir, "pdfs/A/x.md")) != "alone" || exists(filepath.Join(dir, "notes/x.md")) {
+		t.Error("the wrong note was deleted")
 	}
 }

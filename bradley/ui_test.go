@@ -72,7 +72,7 @@ var sample = map[string]string{
 
 func TestViewFitsTheTerminal(t *testing.T) {
 	for _, size := range [][2]int{{80, 24}, {79, 24}, {120, 40}, {20, 5}, {3, 3}, {1, 1}, {200, 4}} {
-		for _, keys := range []string{"", "right", "right right j j", "o", "g", "g x", "d", "right d", "/", "/ w", "/ t enter l", "n"} {
+		for _, keys := range []string{"", "right", "right right j j", "o", "g", "g x", "d", "right d", "/", "/ w", "/ t enter l", "n", "n c 1 2"} {
 			m := press(start(t, sample, size[0], size[1]), keys)
 			lines := strings.Split(m.render(), "\n")
 			if len(lines) > size[1] {
@@ -148,7 +148,7 @@ func TestNoteKeepsItsPlace(t *testing.T) {
 	}
 	// Coming back to the column shows what the editor saved.
 	m = press(m, "h")
-	write(t, notePath(m.dir, "one.pdf"), "changed")
+	write(t, notePath(m.dir, Paper{Name: "one.pdf"}), "changed")
 	if m = press(m, "l"); m.noteTop != 0 || !strings.Contains(m.render(), "changed") {
 		t.Error("the note is stale")
 	}
@@ -213,7 +213,7 @@ func TestGenreChange(t *testing.T) {
 func TestDeletePaperPrompt(t *testing.T) {
 	m := press(start(t, sample, 80, 24), "right d")
 	s := strings.Join(screen(m), "\n")
-	if !strings.Contains(s, "delete paper one.pdf") {
+	if !strings.Contains(s, "delete paper one ") {
 		t.Fatal(s)
 	}
 	for _, keys := range []string{"enter", "esc", "j k enter"} { // cancel is the default
@@ -286,5 +286,63 @@ func TestMarquee(t *testing.T) {
 		if got := marquee("abcdefg", 6, off); got != w {
 			t.Errorf("%d: %q, want %q", off, got, w)
 		}
+	}
+}
+
+func TestCreateNote(t *testing.T) {
+	m := press(start(t, sample, 80, 24), "down n c h j c")
+	if s := strings.Join(screen(m), "\n"); m.mode != modeName || !strings.Contains(s, "new note") || !strings.Contains(s, "hjc") {
+		t.Fatal(s)
+	}
+	if c := press(m, "esc"); c.mode != modePicker || press(c, "c").nameInput != "" {
+		t.Error("esc does not go back to the picker")
+	}
+	bad := press(m, "backspace backspace backspace t h r e e enter")
+	if bad.mode != modeName || bad.status != "file already exists" {
+		t.Error("a used name:", bad.mode, bad.status)
+	}
+	m = press(m, "backspace backspace backspace 1 2 - 2 4 enter")
+	if m.mode != modeMain || m.col != colPapers || selected(m) != "B/12-24.md" {
+		t.Fatal(m.mode, m.status, selected(m))
+	}
+	if !exists(filepath.Join(m.dir, "pdfs/B/12-24.md")) {
+		t.Error("no file")
+	}
+	if st, _, _ := loadState(m.dir); st.LastOpened["12-24.md"].IsZero() {
+		t.Error("the time was not saved")
+	}
+	write(t, filepath.Join(m.dir, "pdfs/B/12-24.md"), "zebra")
+	if s := press(m, "/ z e b r a"); selected(s) != "B/12-24.md" || !strings.Contains(s.render(), "zebra") {
+		t.Error("search does not find the note text")
+	}
+	if o := press(m, "o"); o.mode != modeMain || !strings.HasPrefix(o.status, "open: ") {
+		t.Error("o does not open the note at once:", o.mode, o.status) // the test has no xdg-open
+	}
+	if s := strings.Join(screen(press(m, "d")), "\n"); !strings.Contains(s, "delete note 12-24 ") {
+		t.Error(s)
+	}
+}
+
+func TestCreateNoteInEmptyLibrary(t *testing.T) {
+	if m := press(start(t, nil, 80, 24), "n c a enter"); selected(m) != "unsorted/a.md" {
+		t.Error(m.status, selected(m))
+	}
+}
+
+func TestNamesShowNoExtension(t *testing.T) {
+	exact := strings.Repeat("x", papersWidth) // fits only without its extension
+	m := start(t, map[string]string{"A/one.PDF": "", "A/v1.5 notes.md": "", "A/" + exact + ".pdf": ""}, 80, 24)
+	s := strings.Join(screen(m), "\n")
+	for _, want := range []string{"files", "one ", "v1.5 notes ", exact} {
+		if !strings.Contains(s, want) {
+			t.Errorf("no %q in:\n%s", want, s)
+		}
+	}
+	if low := strings.ToLower(s); strings.Contains(low, ".pdf") || strings.Contains(low, ".md") || strings.Contains(low, "papers") {
+		t.Error(s)
+	}
+	m.selectPaper("A", exact+".pdf")
+	if m.needsScroll() {
+		t.Error("a name that fits scrolls")
 	}
 }

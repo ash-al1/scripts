@@ -34,6 +34,7 @@ const (
 	modeMain mode = iota
 	modeOpen
 	modePicker
+	modeName // names a new note, over the picker
 	modeGenre
 	modeConfirm
 )
@@ -69,7 +70,7 @@ type model struct {
 
 	note      string   // text of the selected paper's note
 	noteMore  bool     // the file is longer than note
-	noteFor   string   // the PDF name that note belongs to
+	noteFor   string   // the paper name that note belongs to
 	noteLines []string // note wrapped to noteWidth
 	noteWidth int      // 0 if note is not wrapped yet
 	noteTop   int      // first line shown
@@ -80,11 +81,12 @@ type model struct {
 	genreInput   string // genre picker
 	genreSel     int
 	picker       filepicker.Model
+	nameInput    string // name of the new note
 
 	searching bool
 	typing    bool // the query is being edited
 	query     string
-	noteText  map[string]string // lower-case notes by PDF name, only while searching
+	noteText  map[string]string // lower-case notes by paper name, only while searching
 	results   []Paper
 	resultCur int
 	// Where the cursor was before the search.
@@ -159,7 +161,7 @@ func (m *model) loadNote() tea.Cmd {
 	if !ok {
 		return nil
 	}
-	text, more, err := readNote(notePath(m.dir, p.Name))
+	text, more, err := readNote(notePath(m.dir, p))
 	if err != nil {
 		return m.setStatus(err.Error())
 	}
@@ -255,7 +257,7 @@ func (m *model) startSearch() tea.Cmd {
 	m.noteText = map[string]string{}
 	for _, g := range m.genres {
 		for _, p := range g.Papers {
-			text, _, err := readNote(notePath(m.dir, p.Name))
+			text, _, err := readNote(notePath(m.dir, p))
 			if err != nil {
 				cmd = m.setStatus(err.Error())
 				continue
@@ -336,7 +338,7 @@ func (m model) updateSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.resultCur = 0
 		return m, m.loadNote()
 	}
-	_, ok := m.selectedPaper()
+	p, ok := m.selectedPaper()
 	switch k = arrow(k); k {
 	case "left", "right":
 		return m, m.moveCol(k, colPapers)
@@ -349,7 +351,7 @@ func (m model) updateSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.loadNote()
 	case "o":
 		if ok {
-			m.mode, m.openSel = modeOpen, 0
+			return m, m.askOpen(p)
 		}
 	case "d":
 		if ok {
@@ -374,11 +376,20 @@ func (m *model) open(p Paper, path string) tea.Cmd {
 	return tea.Batch(cmd, m.refresh(p.Genre, p.Name))
 }
 
+// askOpen opens the open prompt. A note with no PDF opens at once.
+func (m *model) askOpen(p Paper) tea.Cmd {
+	if isNoteName(p.Name) {
+		return m.openNote(p)
+	}
+	m.mode, m.openSel = modeOpen, 0
+	return nil
+}
+
 func (m *model) openNote(p Paper) tea.Cmd {
-	if err := createNote(m.dir, p.Name); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := createNote(m.dir, p); err != nil && !errors.Is(err, fs.ErrExist) {
 		return m.setStatus("create note: " + err.Error())
 	}
-	return m.open(p, notePath(m.dir, p.Name))
+	return m.open(p, notePath(m.dir, p))
 }
 
 // Upload
@@ -450,17 +461,42 @@ func (m *model) upload(src string) tea.Cmd {
 	if err != nil {
 		return tea.Batch(m.refresh(unsorted, name), m.setStatus(err.Error()))
 	}
-	m.state.LastOpened[name] = time.Now().UTC()
+	return m.openNew(Paper{Name: name, Genre: unsorted}, "file added")
+}
+
+// openNew opens the empty note of a paper that was just added.
+func (m *model) openNew(p Paper, status string) tea.Cmd {
+	m.state.LastOpened[p.Name] = time.Now().UTC()
 	if err := saveState(m.dir, m.state); err != nil {
-		return tea.Batch(m.refresh(unsorted, name), m.setStatus("save state: "+err.Error()))
+		return tea.Batch(m.refresh(p.Genre, p.Name), m.setStatus("save state: "+err.Error()))
 	}
+	// Show it even if the open fails.
+	cmd := m.refresh(p.Genre, p.Name)
 	id := m.statusID
-	cmd := m.openNote(Paper{Name: name, Genre: unsorted})
+	cmd = tea.Batch(cmd, m.openNote(p))
 	if m.statusID != id {
 		return cmd // the open failed; keep its message
 	}
-	return tea.Batch(cmd, m.setStatus("file added"))
+	return tea.Batch(cmd, m.setStatus(status))
 }
+
+// createEntry creates the note named in the prompt, in the current genre, and
+// opens it.
+func (m *model) createEntry() tea.Cmd {
+	genre := unsorted
+	if p, ok := m.selectedPaper(); ok {
+		genre = p.Genre
+	}
+	p, err := newNote(m.dir, genre, m.nameInput)
+	if err != nil {
+		return m.setStatus(err.Error())
+	}
+	m.mode, m.col = modeMain, colPapers
+	return m.openNew(p, "note created")
+}
+
+// picking reports whether the file picker is on the screen.
+func (m model) picking() bool { return m.mode == modePicker || m.mode == modeName }
 
 // Update
 
@@ -475,7 +511,7 @@ func (m model) handle(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = max(msg.Width, 0), max(msg.Height, 0)
-		if m.mode == modePicker {
+		if m.picking() {
 			m.picker.SetHeight(m.pickerHeight())
 			var cmd tea.Cmd
 			m.picker, cmd = m.picker.Update(msg)
@@ -506,6 +542,8 @@ func (m model) handle(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateOpen(msg)
 		case modePicker:
 			return m.updatePicker(msg)
+		case modeName:
+			return m.updateName(msg)
 		case modeGenre:
 			return m.updateGenre(msg)
 		case modeConfirm:
@@ -513,7 +551,7 @@ func (m model) handle(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m.updateMain(msg)
 	}
-	if m.mode == modePicker {
+	if m.picking() {
 		var cmd tea.Cmd
 		m.picker, cmd = m.picker.Update(msg)
 		return m, cmd
@@ -522,8 +560,12 @@ func (m model) handle(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) updatePicker(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	if msg.String() == "esc" {
+	switch msg.String() {
+	case "esc":
 		m.mode = modeMain
+		return m, nil
+	case "c":
+		m.mode, m.nameInput = modeName, ""
 		return m, nil
 	}
 	var cmd tea.Cmd
@@ -535,6 +577,22 @@ func (m model) updatePicker(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmd, m.setStatus("not a pdf file"))
 	}
 	return m, cmd
+}
+
+func (m model) updateName(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.mode = modePicker
+	case "enter":
+		return m, m.createEntry()
+	case "backspace":
+		if r := []rune(m.nameInput); len(r) > 0 {
+			m.nameInput = string(r[:len(r)-1])
+		}
+	default:
+		m.nameInput += cleanName(msg.Text)
+	}
+	return m, nil
 }
 
 func (m model) updateMain(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -566,7 +624,7 @@ func (m model) updateMain(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	case "o":
 		if ok {
-			m.mode, m.openSel = modeOpen, 0
+			return m, m.askOpen(p)
 		}
 	case "d":
 		if !ok {
@@ -666,7 +724,7 @@ func (m model) updateOpen(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.openSel == 0 {
-			return m, m.open(p, pdfPath(m.dir, p))
+			return m, m.open(p, paperPath(m.dir, p))
 		}
 		return m, m.openNote(p)
 	}
@@ -798,9 +856,12 @@ func (m model) render() string {
 		return ""
 	}
 	var box string
+	view := m.mainView
 	switch m.mode {
 	case modePicker:
-		return fit(m.pickerView(), m.width, m.height)
+		view = m.pickerView
+	case modeName:
+		view, box = m.pickerView, m.nameBox()
 	case modeOpen:
 		box = m.openBox()
 	case modeGenre:
@@ -808,7 +869,7 @@ func (m model) render() string {
 	case modeConfirm:
 		box = m.confirmBox()
 	}
-	screen := fit(m.mainView(), m.width, m.height)
+	screen := fit(view(), m.width, m.height)
 	if box == "" {
 		return screen
 	}
@@ -832,7 +893,7 @@ func (m model) mainView() []string {
 		gap := m.width - lipgloss.Width(head) - lipgloss.Width(msg) - 2
 		head += pad(max(gap, 1)) + msg
 	}
-	labels := pad(2) + cell("genre", gw, dim) + pad(2) + cell("papers", pw, dim)
+	labels := pad(2) + cell("genre", gw, dim) + pad(2) + cell("files", pw, dim)
 	if wide {
 		style := dim
 		if m.col == colNotes {
@@ -876,7 +937,7 @@ func (m model) mainView() []string {
 		line += cell(name, gw, style) + pad(2)
 		name, style = "", plain
 		if j := ptop + i; j < len(papers) {
-			name = cleanName(papers[j].Name)
+			name = shownName(papers[j])
 			if j == pcur {
 				name, style = marquee(name, pw, m.scrollOff), m.rowStyle(colPapers)
 			}
@@ -892,7 +953,7 @@ func (m model) mainView() []string {
 
 func (m model) pickerView() []string {
 	lines := []string{
-		pad(2) + bold.Render("bradley"),
+		pad(2) + bold.Render("bradley") + pad(2) + dim.Render("c  new note"),
 		"",
 		pad(2) + dim.Render(cleanName(m.picker.CurrentDirectory)),
 	}
@@ -922,17 +983,23 @@ func (m model) openBox() string {
 	return boxStyle.Render(strings.Join(lines, "\n"))
 }
 
+const inputWidth = 33 // 32 letters and the cursor
+
+// inputLine draws a text field. The end of a long text shows.
+func inputLine(s string) string {
+	if n := lipgloss.Width(s); n > inputWidth-1 {
+		s = ansi.Cut(s, n-(inputWidth-1), n)
+	}
+	return s + reverse.Render(" ") + pad(inputWidth-1-lipgloss.Width(s))
+}
+
+func (m model) nameBox() string {
+	return boxStyle.Render(cell("new note", inputWidth, dim) + "\n" + inputLine(m.nameInput))
+}
+
 func (m model) genreBox() string {
-	const w = 33 // 32 letters and the cursor
-	input := m.genreInput
-	if n := lipgloss.Width(input); n > w-1 {
-		input = ansi.Cut(input, n-(w-1), n)
-	}
-	lines := []string{
-		cell("genre", w, dim),
-		input + reverse.Render(" ") + pad(w-1-lipgloss.Width(input)),
-		"",
-	}
+	const w = inputWidth
+	lines := []string{cell("genre", w, dim), inputLine(m.genreInput), ""}
 	selected := reverse
 	if m.genreInput != "" {
 		selected = bold // enter uses the text, not the list
@@ -954,7 +1021,10 @@ func (m model) confirmBox() string {
 	title, yes := "remove genre "+m.confirmGenre, "remove"
 	if m.confirmGenre == "" {
 		p, _ := m.selectedPaper()
-		title, yes = "delete paper "+p.Name, "delete"
+		title, yes = "delete paper "+shownName(p), "delete"
+		if isNoteName(p.Name) {
+			title = "delete note " + shownName(p)
+		}
 	}
 	title = cleanName(title)
 	// A long name stays on one row if the terminal is wide enough.
@@ -1015,7 +1085,7 @@ func (m model) scrollKey() string {
 }
 
 func (m model) needsScroll() bool {
-	if m.width <= 0 || m.mode == modePicker {
+	if m.width <= 0 || m.picking() {
 		return false
 	}
 	gw, pw := m.columnWidths()
@@ -1027,7 +1097,7 @@ func (m model) needsScroll() bool {
 		return true
 	}
 	p, ok := m.selectedPaper()
-	return ok && lipgloss.Width(cleanName(p.Name)) > pw
+	return ok && lipgloss.Width(shownName(p)) > pw
 }
 
 // syncScroll restarts the scrolling when the selection changes. The timer runs
@@ -1140,4 +1210,9 @@ func clean(s string) string {
 // cleanName is clean for one-line text.
 func cleanName(s string) string {
 	return strings.ReplaceAll(clean(s), "\n", " ")
+}
+
+// shownName is the name of a paper on the screen, without its extension.
+func shownName(p Paper) string {
+	return cleanName(strings.TrimSuffix(p.Name, filepath.Ext(p.Name)))
 }
